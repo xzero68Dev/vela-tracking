@@ -2994,6 +2994,51 @@ async def list_customers(q: str = "", limit: int = 200, x_api_key: str = Header(
     return {"customers": rows, "count": len(rows)}
 
 
+@app.get("/admin/customer-lookup")
+async def admin_customer_lookup(phone: str, x_api_key: str = Header(default="")):
+    """ค้นลูกค้าจากเบอร์ (หน้า 'สั่งเอง') → คืนชื่อ + ที่อยู่ล่าสุด เพื่อเติมฟอร์มอัตโนมัติ
+    ใช้ที่อยู่จากออเดอร์ล่าสุด (ตรงกับที่เคยส่งจริงที่สุด) · fallback ตาราง customers"""
+    check_admin_key(x_api_key)
+    ph = _norm_phone(phone or "")
+    if len(ph) < 9:
+        return {"found": False}
+    sb = get_supabase()
+    name = ""; full_address = ""; province = ""; zip_ = ""
+    try:
+        o = sb.table("orders").select("customer,full_address,province,zip,created_at") \
+            .eq("phone", ph).order("created_at", desc=True).limit(1).execute()
+        if o.data:
+            r = o.data[0]
+            name = r.get("customer") or ""
+            full_address = r.get("full_address") or ""
+            province = r.get("province") or ""
+            zip_ = str(r.get("zip") or "")
+    except Exception as e:
+        print(f"[customer-lookup] order error: {e}")
+    try:
+        c = sb.table("customers").select("name,display_name,address,province,zip").eq("phone", ph).limit(1).execute()
+        if c.data:
+            cc = c.data[0]
+            if not name:         name = cc.get("name") or cc.get("display_name") or ""
+            if not full_address: full_address = cc.get("address") or ""
+            if not province:     province = cc.get("province") or ""
+            if not zip_:         zip_ = str(cc.get("zip") or "")
+    except Exception as e:
+        print(f"[customer-lookup] customer error: {e}")
+    # นับจำนวนออเดอร์เก่า (ให้ admin รู้ว่าลูกค้าเก่า)
+    order_count = 0
+    try:
+        cnt = sb.table("orders").select("order_id", count="exact").eq("phone", ph).execute()
+        order_count = cnt.count or 0
+    except Exception:
+        pass
+    return {
+        "found": bool(name or full_address),
+        "name": name, "full_address": full_address,
+        "province": province, "zip": zip_, "order_count": order_count,
+    }
+
+
 class VipUpdateRequest(BaseModel):
     id:               Optional[int] = None
     phone:            Optional[str] = None
