@@ -2172,7 +2172,11 @@ async def my_order(order_id: str):
     if not oid:
         raise HTTPException(status_code=400, detail="ต้องระบุ order_id")
     sb = get_supabase()
-    res = sb.table("orders").select(_PUBLIC_ORDER_FIELDS).eq("order_id", oid).limit(1).execute()
+    # ลองดึง gift_items ด้วย (โชว์ของแถมในหน้า order-complete); ถอยกลับถ้ายังไม่รัน migration
+    try:
+        res = sb.table("orders").select(_PUBLIC_ORDER_FIELDS + ",gift_items").eq("order_id", oid).limit(1).execute()
+    except Exception:
+        res = sb.table("orders").select(_PUBLIC_ORDER_FIELDS).eq("order_id", oid).limit(1).execute()
     if not res.data:
         raise HTTPException(status_code=404, detail="ไม่พบออเดอร์")
     return {"order": res.data[0]}
@@ -2584,12 +2588,22 @@ async def admin_orders_list(sort: str = "created_at", limit: int = 1000,
     check_admin_key(x_api_key)
     sb = get_supabase()
     sort_col = sort if sort in ("created_at", "order_date") else "created_at"
-    query = sb.table("orders").select(_ADMIN_ORDER_FIELDS)
     id_list = [i.strip() for i in (ids or "").split(",") if i.strip()]
-    if id_list:
-        query = query.in_("order_id", id_list)
-    res = db_execute(query.order(sort_col, desc=True).limit(min(int(limit or 1000), 2000)),
-                     label="admin_orders_list")
+    lim = min(int(limit or 1000), 2000)
+    # ลองดึงพร้อม gift_items/promo_codes ก่อน; ถ้ายังไม่รัน migration (คอลัมน์ไม่มี) ถอยกลับ field เดิม
+    def _run(fields):
+        q = sb.table("orders").select(fields)
+        if id_list:
+            q = q.in_("order_id", id_list)
+        return q.order(sort_col, desc=True).limit(lim).execute()
+    try:
+        res = _run(_ADMIN_ORDER_FIELDS + ",gift_items,promo_codes")
+    except Exception as e:
+        print(f"[admin_orders_list] gift fields unavailable (รัน migration?): {e}")
+        res = db_execute(sb.table("orders").select(_ADMIN_ORDER_FIELDS).in_("order_id", id_list).order(sort_col, desc=True).limit(lim)
+                         if id_list else
+                         sb.table("orders").select(_ADMIN_ORDER_FIELDS).order(sort_col, desc=True).limit(lim),
+                         label="admin_orders_list")
     orders = res.data or []
     _join_tracking(sb, orders)
     return {"orders": orders, "count": len(orders)}
@@ -2733,6 +2747,21 @@ async def admin_create_order(body: AdminCreateOrderRequest, x_api_key: str = Hea
         order_row["paid_at"] = now.isoformat()
     db_execute(sb.table("orders").insert(order_row), label="admin_create_order.insert")
 
+    # โปรโมชัน (GWP) — ประเมินจาก items (admin สร้างออเดอร์ LINE) · backend ตัดสินของแถมจริง
+    gift_cost_total = 0.0
+    try:
+        if body.items:
+            promo = evaluate_promotions(sb, body.items, channel="line")
+            if promo["gifts"]:
+                sb.table("orders").update({
+                    "gift_items":  promo["gifts"],
+                    "promo_codes": promo["promo_codes"],
+                }).eq("order_id", oid).execute()
+                gift_cost_total = sum(float(g.get("unit_cost") or 0) * int(g.get("qty") or 1) for g in promo["gifts"])
+                print(f"[promo] admin order {oid} ได้ของแถม: {[g.get('sku') for g in promo['gifts']]}")
+    except Exception as e:
+        print(f"[promo] admin evaluate skipped ({oid}): {e}")
+
     # เก็บลูกค้าเข้า customers ถ้ายังไม่มี (ไม่ทับข้อมูลเดิม)
     try:
         if ph:
@@ -2770,6 +2799,7 @@ async def admin_create_order(body: AdminCreateOrderRequest, x_api_key: str = Hea
             coffee_cost, packaging = round(coffee, 2), round(pack_1l + pack_200, 2)
         else:
             coffee_cost, packaging = _costs_from_sku_string(body.sku or "")
+        coffee_cost = round(coffee_cost + gift_cost_total, 2)   # + ต้นทุนของแถม GWP
         revenue = float(body.total or 0)
         ship    = float(body.shipping_cost or 0)
         sb.table("accounting").upsert({
@@ -2784,10 +2814,17 @@ async def admin_create_order(body: AdminCreateOrderRequest, x_api_key: str = Hea
             "packaging":  packaging,
             "other":      0,
             "net_profit": round(revenue - coffee_cost - packaging - ship, 2),
-            "note":       "สั่งเอง/ไลน์",
+            "note":       "สั่งเอง/ไลน์" + (" +ของแถม GWP" if gift_cost_total > 0 else ""),
         }, on_conflict="order_id").execute()
     except Exception as e:
         print(f"[admin-create-order] accounting error: {e}")
+
+    # ตัดสต็อกของแถมถ้าออเดอร์นี้สร้างมาแบบ "ชำระแล้ว" (LINE ลูกค้าโอนมาแล้ว)
+    if status in ("ชำระแล้ว", "เตรียมจัดส่ง", "จัดส่งแล้ว", "จัดส่งสำเร็จ"):
+        try:
+            await _consume_gift_stock(sb, oid)
+        except Exception as e:
+            print(f"[promo] admin consume error ({oid}): {e}")
 
     print(f"[admin-create-order] สร้างออเดอร์เอง {oid} ({cust} ...{ph[-4:] if ph else '?'}) ยอด {order_row['total']}"
           + (f" + แทรก {trk.upper()}" if trk else ""))
@@ -3670,6 +3707,230 @@ def _costs_from_sku_string(sku_str: str):
     return round(coffee, 2), round(pack_1l + pack_200, 2)
 
 
+# ============================================================
+#  Promo Engine — ระบบโปรโมชันยืดหยุ่น (GWP ก่อน; tier/free_ship ไว้อนาคต)
+#  โปรเก็บในตาราง promotions (ตั้งค่าได้ ไม่ต้องแก้โค้ด)
+#  backend เป็นตัวตัดสิน "ของแถม" จริงเสมอ — ไม่เชื่อค่าจาก frontend
+#  (best-effort: ถ้ายังไม่รัน migration promotions ทุกฟังก์ชันคืนค่าว่าง ไม่พังระบบขาย)
+# ============================================================
+def _promo_parse_ts(s):
+    from datetime import timezone
+    try:
+        s = str(s or "").strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+def _promo_in_window(p, now_dt):
+    st = _promo_parse_ts(p.get("starts_at"))
+    en = _promo_parse_ts(p.get("ends_at"))
+    if st and now_dt < st:
+        return False
+    if en and now_dt > en:
+        return False
+    return True
+
+def _active_promotions(sb, channel="web"):
+    """คืนโปรที่ active + อยู่ในช่วงเวลา + (GWP) ยังมี gift_stock > 0 — เรียง priority มาก→น้อย"""
+    from datetime import timezone
+    try:
+        res = sb.table("promotions").select("*").eq("active", True).execute()
+    except Exception as e:
+        print(f"[promo] load skipped (ยังไม่รัน migration?): {e}")
+        return []
+    now_dt = datetime.now(timezone.utc)
+    out = []
+    for p in (res.data or []):
+        if not _promo_in_window(p, now_dt):
+            continue
+        chans = p.get("channels") or ["web", "line"]
+        if channel and chans and channel not in chans:
+            continue
+        if p.get("type") == "gift_with_purchase":
+            gs = p.get("gift_stock")
+            if gs is not None and int(gs) <= 0:
+                continue
+        out.append(p)
+    out.sort(key=lambda x: int(x.get("priority") or 0), reverse=True)
+    return out
+
+def _promo_item_sku_qty(it):
+    if isinstance(it, dict):
+        return str(it.get("sku") or "").upper().strip(), int(it.get("qty") or 0)
+    return str(getattr(it, "sku", "") or "").upper().strip(), int(getattr(it, "qty", 0) or 0)
+
+def _promo_eligible_qty(p, items):
+    """นับจำนวนชิ้นที่เข้าเงื่อนไข (เฉพาะ eligible_skus; ว่าง = ทุก SKU ที่ไม่ใช่ของแถม)"""
+    elig = [s.upper() for s in (p.get("eligible_skus") or [])]
+    gift_sku = (p.get("gift_sku") or "").upper()
+    total = 0
+    for it in (items or []):
+        sku, qty = _promo_item_sku_qty(it)
+        if not sku:
+            continue
+        if elig:
+            if sku not in elig:
+                continue
+        elif sku == gift_sku:
+            continue
+        total += qty
+    return total
+
+def evaluate_promotions(sb, items, channel="web"):
+    """ประเมินโปรทั้งหมดกับตะกร้า → {gifts, promo_codes, nudges}
+    ใช้ทั้ง /promotions/active (แสดงผล) และ create_order (ตัดสินของแถมจริง)"""
+    gifts, promo_codes, nudges = [], [], []
+    for p in _active_promotions(sb, channel):
+        if p.get("type") != "gift_with_purchase":
+            continue
+        min_qty = int(p.get("min_qty") or 0)
+        qty = _promo_eligible_qty(p, items)
+        if min_qty and qty >= min_qty:
+            times = (qty // min_qty) if p.get("repeat_per_order") else 1
+            gifts.append({
+                "sku":        p.get("gift_sku"),
+                "name":       p.get("gift_name") or p.get("gift_sku"),
+                "qty":        int(p.get("gift_qty") or 1) * max(1, times),
+                "unit_cost":  float(p.get("gift_unit_cost") or 0),
+                "promo_code": p.get("code"),
+            })
+            promo_codes.append(p.get("code"))
+        elif min_qty:
+            nudges.append({
+                "promo_code": p.get("code"),
+                "need":       max(0, min_qty - qty),
+                "gift_name":  p.get("gift_name") or p.get("gift_sku"),
+            })
+    return {"gifts": gifts, "promo_codes": promo_codes, "nudges": nudges}
+
+async def _consume_gift_stock(sb, order_id):
+    """ลด gift_stock ของโปรที่ออเดอร์นี้ได้รับ — ครั้งเดียวต่อออเดอร์ (กันซ้ำด้วย gift_consumed_at)
+    Render รัน WEB_CONCURRENCY=1 → read-then-write ปลอดภัยพอสำหรับเฟสนี้
+    gift_stock=null (ไม่จำกัด) จะไม่ถูกแตะ"""
+    try:
+        res = sb.table("orders").select("promo_codes,gift_items,gift_consumed_at") \
+            .eq("order_id", order_id).limit(1).execute()
+        if not res.data:
+            return
+        o = res.data[0]
+        if o.get("gift_consumed_at"):
+            return
+        gifts = o.get("gift_items") or []
+        if not gifts:
+            return
+        for g in gifts:
+            code = g.get("promo_code")
+            gq   = int(g.get("qty") or 1)
+            if not code:
+                continue
+            pr = sb.table("promotions").select("gift_stock").eq("code", code).limit(1).execute()
+            if pr.data and pr.data[0].get("gift_stock") is not None:
+                cur  = int(pr.data[0]["gift_stock"])
+                newv = max(0, cur - gq)
+                sb.table("promotions").update({"gift_stock": newv}).eq("code", code).execute()
+                print(f"[promo] gift_stock {code}: {cur} → {newv} (order {order_id})")
+        sb.table("orders").update({"gift_consumed_at": datetime.utcnow().isoformat()}) \
+            .eq("order_id", order_id).execute()
+    except Exception as e:
+        print(f"[promo] consume gift_stock error ({order_id}): {e}")
+
+
+@app.get("/promotions/active")
+async def promotions_active(channel: str = "web"):
+    """โปรที่ลูกค้าเห็นได้ (public) — ใช้โชว์แบนเนอร์/badge/nudge บนหน้าเว็บ
+    ไม่ส่งต้นทุน/สต็อกภายในออกไป · ของแถมจริงตัดสินตอนสั่งที่ backend"""
+    sb = get_supabase()
+    public = []
+    for p in _active_promotions(sb, channel):
+        public.append({
+            "code":          p.get("code"),
+            "name":          p.get("name"),
+            "type":          p.get("type"),
+            "eligible_skus": p.get("eligible_skus") or [],
+            "min_qty":       p.get("min_qty"),
+            "gift_sku":      p.get("gift_sku"),
+            "gift_name":     p.get("gift_name"),
+            "gift_qty":      p.get("gift_qty") or 1,
+            "banner_text":   p.get("banner_text"),
+            "nudge_text":    p.get("nudge_text"),
+            "unlocked_text": p.get("unlocked_text"),
+            "banner_image_url": p.get("banner_image_url"),
+            "priority":      p.get("priority") or 0,
+        })
+    return {"promotions": public}
+
+
+class PromotionUpsert(BaseModel):
+    code:             str
+    name:             str
+    type:             str = "gift_with_purchase"
+    active:           bool = False
+    starts_at:        str
+    ends_at:          str
+    channels:         list = ["web", "line"]
+    eligible_skus:    list = []
+    min_qty:          Optional[int] = None
+    min_subtotal:     Optional[float] = None
+    gift_sku:         Optional[str] = None
+    gift_name:        Optional[str] = None
+    gift_qty:         int = 1
+    gift_stock:       Optional[int] = None
+    gift_unit_cost:   Optional[float] = None
+    discount_pct:     Optional[float] = None
+    repeat_per_order: bool = False
+    banner_text:      Optional[str] = None
+    nudge_text:       Optional[str] = None
+    unlocked_text:    Optional[str] = None
+    banner_image_url: Optional[str] = None
+    priority:         int = 0
+
+@app.get("/admin/promotions")
+async def admin_list_promotions(x_api_key: str = Header(default="")):
+    """ดูโปรทั้งหมด (admin) — แนบจำนวนออเดอร์ที่ได้รับโปรแต่ละตัว"""
+    check_admin_key(x_api_key)
+    sb = get_supabase()
+    try:
+        res = sb.table("promotions").select("*").order("priority", desc=True).execute()
+        promos = res.data or []
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"โหลดโปรไม่ได้ (รัน migration หรือยัง?): {e}")
+    for p in promos:
+        try:
+            cnt = sb.table("orders").select("order_id", count="exact") \
+                .contains("promo_codes", [p.get("code")]).execute()
+            p["orders_count"] = cnt.count or 0
+        except Exception:
+            p["orders_count"] = None
+    return {"promotions": promos}
+
+@app.post("/admin/promotions")
+async def admin_upsert_promotion(body: PromotionUpsert, x_api_key: str = Header(default="")):
+    """สร้าง/แก้โปร (upsert ด้วย code) — ใช้โดยหน้า /admin/promotions (เฟส 2)"""
+    check_admin_key(x_api_key)
+    sb = get_supabase()
+    try:
+        row = body.dict()
+    except Exception:
+        row = body.model_dump()
+    sb.table("promotions").upsert(row, on_conflict="code").execute()
+    return {"success": True, "code": body.code}
+
+@app.post("/admin/promotions/toggle")
+async def admin_toggle_promotion(code: str, active: bool, x_api_key: str = Header(default="")):
+    """เปิด/ปิดโปรเร็วๆ (ไม่ต้องส่งทั้ง row)"""
+    check_admin_key(x_api_key)
+    sb = get_supabase()
+    sb.table("promotions").update({"active": bool(active)}).eq("code", code).execute()
+    return {"success": True, "code": code, "active": bool(active)}
+
+
 @app.post("/orders/create")
 async def create_order(body: CreateOrderRequest):
     """สร้าง order จากหน้าเว็บ — ยังไม่ให้ point ตรงนี้ ต้องรอยืนยันการชำระเงินก่อน (ดู /admin/confirm-payment)"""
@@ -3819,6 +4080,23 @@ async def create_order(body: CreateOrderRequest):
     except Exception as e:
         print(f"[orders/create] item_skus store skipped (ต้องรัน migration?): {e}")
 
+    # โปรโมชัน (GWP) — backend ตัดสิน "ของแถม" จริง ไม่เชื่อค่าจาก frontend
+    # best-effort: ถ้ายังไม่รัน migration promotions จะข้าม ไม่กระทบการสร้างออเดอร์
+    gift_cost_total = 0.0
+    gift_line = ""   # บรรทัดของแถม ใช้ต่อในข้อความแจ้ง admin/ลูกค้า
+    try:
+        promo = evaluate_promotions(sb, body.items, channel="web")
+        if promo["gifts"]:
+            sb.table("orders").update({
+                "gift_items":  promo["gifts"],
+                "promo_codes": promo["promo_codes"],
+            }).eq("order_id", body.order_id).execute()
+            gift_cost_total = sum(float(g.get("unit_cost") or 0) * int(g.get("qty") or 1) for g in promo["gifts"])
+            gift_line = "🎁 ของแถม: " + ", ".join(f"{g.get('name')} × {int(g.get('qty') or 1)}" for g in promo["gifts"])
+            print(f"[promo] order {body.order_id} ได้ของแถม: {[g.get('sku') for g in promo['gifts']]}")
+    except Exception as e:
+        print(f"[promo] evaluate/store skipped ({body.order_id}): {e}")
+
     # เก็บลูกค้าลงตาราง customers อัตโนมัติ — เฉพาะเบอร์ที่ยังไม่มี (ไม่ทับข้อมูลเดิมของคน login)
     try:
         cust_phone = (body.phone or "").replace("-", "").replace(" ", "").strip()
@@ -3854,6 +4132,8 @@ async def create_order(body: CreateOrderRequest):
 
     # บันทึกบัญชีออเดอร์เว็บ — รายรับ + ต้นทุน + กำไร (ค่าส่งอัปเดตตอน add-shipping)
     coffee_cost, packaging = _web_order_costs(body.items)
+    coffee_cost = round(coffee_cost + gift_cost_total, 2)   # + ต้นทุนของแถม GWP (รวมใน coffee cost)
+    acc_note = "web" + (" +ของแถม GWP" if gift_cost_total > 0 else "")
     sb.table("accounting").upsert({
         "order_id":   body.order_id,
         "order_date": datetime.utcnow().strftime("%Y-%m-%d"),
@@ -3866,7 +4146,7 @@ async def create_order(body: CreateOrderRequest):
         "packaging":  packaging,
         "other":      0,
         "net_profit": round(total_paid - coffee_cost - packaging, 2),
-        "note":       "web",
+        "note":       acc_note,
     }, on_conflict="order_id").execute()
 
     # แจ้ง admin ตอนมีออเดอร์ใหม่จากเว็บ
@@ -3875,7 +4155,8 @@ async def create_order(body: CreateOrderRequest):
         ADMIN_LINE_USER_ID,
         f"🛒 ออเดอร์ใหม่! {body.customer} ({body.phone})\n"
         f"สินค้า: {sku_summary}\n"
-        f"ยอด: ฿{total_paid:,.0f}" + (f" ({'ลดลูกค้าใหม่' if used_first else f'VIP {vip_pct}%'} -฿{discount:,.0f})" if discount > 0 else "") + "\n"
+        + (gift_line + "\n" if gift_line else "")
+        + f"ยอด: ฿{total_paid:,.0f}" + (f" ({'ลดลูกค้าใหม่' if used_first else f'VIP {vip_pct}%'} -฿{discount:,.0f})" if discount > 0 else "") + "\n"
         f"Order ID: {body.order_id}"
     )
 
@@ -3897,7 +4178,8 @@ async def create_order(body: CreateOrderRequest):
             cust_msg = (
                 f"VeLA Cold Brew: รับออเดอร์ #{body.order_id} แล้วค่ะ 🐰\n"
                 f"ยอดชำระ ฿{total_paid:,.0f}\n"
-                f"กรุณาโอนเงินแล้วแนบสลิปเพื่อยืนยัน เดี๋ยวจัดส่งให้ไวๆ เลยค่ะ\n"
+                + (gift_line + "\n" if gift_line else "")
+                + f"กรุณาโอนเงินแล้วแนบสลิปเพื่อยืนยัน เดี๋ยวจัดส่งให้ไวๆ เลยค่ะ\n"
                 f"ดูออเดอร์ / แนบสลิป: velacoldbrew.com/account"
             )
             await send_line_notify(line_uid, cust_msg, barcode=body.order_id, status="order_created",
@@ -4203,6 +4485,11 @@ async def _finalize_slip_paid(sb, order_id, customer, phone, total, slip_url,
         print(f"[referral] apply error (slip {order_id}): {e}")
     # ChatGPT Ads — ยิง order_created (background, ไม่ block; idempotent ด้วย oai_sent_at)
     _fire_oai_bg(order_id)
+    # โปรโมชัน — ตัดสต็อกของแถม GWP เมื่อชำระแล้ว (idempotent ด้วย gift_consumed_at)
+    try:
+        await _consume_gift_stock(sb, order_id)
+    except Exception as e:
+        print(f"[promo] consume error (slip {order_id}): {e}")
     # P3: ยิง purchase event ตอนสลิปผ่านจริงเท่านั้น (dedupe ต่อ order — ยิงกี่ครั้งก็ 1 แถว)
     await _log_event(sb, "purchase", event_id=f"purchase-{order_id}", order_id=order_id,
                      value=float(total or slip_amount or 0), phone=phone, source="web")
@@ -5192,6 +5479,12 @@ async def confirm_payment(order_id: str, x_api_key: str = Header(default="")):
 
     # ChatGPT Ads — ยิง order_created (background, ไม่ block; idempotent ด้วย oai_sent_at)
     _fire_oai_bg(order_id)
+
+    # โปรโมชัน — ตัดสต็อกของแถม GWP เมื่อยืนยันชำระ (idempotent ด้วย gift_consumed_at)
+    try:
+        await _consume_gift_stock(sb, order_id)
+    except Exception as e:
+        print(f"[promo] consume error (confirm {order_id}): {e}")
 
     # แจ้งลูกค้าทาง LINE ว่ายืนยันการชำระเงินแล้ว
     await _notify_customer(sb, order_id, phone or "", order.get("customer") or "",
