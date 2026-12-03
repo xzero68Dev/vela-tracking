@@ -5772,6 +5772,55 @@ async def get_leaderboard(limit: int = 10, phone: Optional[str] = None, period: 
     return response
 
 
+class LineVerifyRequest(BaseModel):
+    id_token: str
+
+@app.post("/auth/line-verify")
+async def line_verify(body: LineVerifyRequest):
+    """รีเฟรช session token แบบปลอดภัย: รับ LINE ID token (จาก LIFF getIDToken / OAuth id_token)
+    → ยืนยันกับ LINE จริง (ป้องกันการปลอม line_user_id) → ออก session token ของเรา
+    ใช้ตอนเปิดเว็บเพื่อให้ลูกค้าเก่ามี token ใช้ได้เสมอ (ไม่ต้องล็อกอินใหม่/ไม่เจอ 401)"""
+    tok = (body.id_token or "").strip()
+    if not tok:
+        raise HTTPException(status_code=400, detail="ต้องมี id_token")
+    LINE_CHANNEL_ID = os.getenv("LINE_CHANNEL_ID", "2010290578")
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            vr = await client.post(
+                "https://api.line.me/oauth2/v2.1/verify",
+                data={"id_token": tok, "client_id": LINE_CHANNEL_ID},
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+        if vr.status_code != 200:
+            raise HTTPException(status_code=401, detail="LINE id_token ไม่ผ่านการยืนยัน")
+        claims = vr.json()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"ยืนยัน LINE ไม่ได้: {e}")
+    line_uid = (claims.get("sub") or "").strip()
+    if not line_uid:
+        raise HTTPException(status_code=401, detail="LINE id_token ไม่มี sub")
+    sb = get_supabase()
+    # upsert โปรไฟล์ล่าสุด (ชื่อ/รูป) — ไม่ทับเบอร์/ที่อยู่เดิม
+    try:
+        sb.table("customers").upsert({
+            "line_user_id": line_uid,
+            "display_name": claims.get("name"),
+            "picture_url":  claims.get("picture"),
+        }, on_conflict="line_user_id").execute()
+    except Exception as e:
+        print(f"[line-verify] upsert error: {e}")
+    cust = None
+    try:
+        res = sb.table("customers").select("*").eq("line_user_id", line_uid).limit(1).execute()
+        cust = res.data[0] if res.data else None
+    except Exception as e:
+        print(f"[line-verify] load error: {e}")
+    token = _make_customer_token(phone=(cust or {}).get("phone") or "", line_user_id=line_uid)
+    return {"success": True, "customer": cust, "token": token}
+
+
 class LineOAuthRequest(BaseModel):
     code:         str
     redirect_uri: str
