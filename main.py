@@ -2444,7 +2444,7 @@ async def public_receipt_info(token: str):
     }
 
 _CUSTOMER_PUBLIC_FIELDS = ("id,line_user_id,display_name,picture_url,phone,name,"
-                           "address,province,zip,notify_channel")
+                           "address,province,zip,notify_channel,public_name_set")
 
 @app.get("/customers/by-line/{line_user_id}")
 async def customer_by_line(line_user_id: str, x_auth_token: str = Header(default="")):
@@ -2456,7 +2456,11 @@ async def customer_by_line(line_user_id: str, x_auth_token: str = Header(default
     #   (ตอนนั้นยังไม่มี token) การบังคับจะทำให้ login LINE พัง (chicken-and-egg)
     #   line_user_id เป็น id ทึบ (เดา/ไล่ไม่ได้) เหลือเป็น residual เล็กใน roadmap
     sb = get_supabase()
-    res = sb.table("customers").select(_CUSTOMER_PUBLIC_FIELDS).eq("line_user_id", lid).limit(1).execute()
+    try:
+        res = sb.table("customers").select(_CUSTOMER_PUBLIC_FIELDS).eq("line_user_id", lid).limit(1).execute()
+    except Exception:
+        # เผื่อ public_name_set ยังไม่ถูกเพิ่ม (ยังไม่รัน migration) → ใช้ * แทน ไม่ให้ login พัง
+        res = sb.table("customers").select("*").eq("line_user_id", lid).limit(1).execute()
     return {"customer": (res.data[0] if res.data else None)}
 
 def _display_name_taken(sb, name: str, exclude_lid: str = "", exclude_phone: str = "") -> bool:
@@ -2569,6 +2573,14 @@ async def upsert_customer_profile(body: CustomerProfileBody, x_auth_token: str =
         if not res.data:   # เผื่อไม่มี row เดิม → insert ใหม่
             res = sb.table("customers").insert({**data, "phone": ph}).execute()
         cust = res.data[0] if res.data else None
+    # ลูกค้าส่ง name มาเอง (ตั้งชื่อที่ใช้โชว์) → mark public_name_set → หน้า public โชว์ชื่อเต็ม
+    # best-effort: ยังไม่รัน migration ก็ข้าม ไม่กระทบการบันทึกโปรไฟล์
+    if nm and cust and cust.get("id"):
+        try:
+            sb.table("customers").update({"public_name_set": True}).eq("id", cust["id"]).execute()
+            cust["public_name_set"] = True
+        except Exception as e:
+            print(f"[profile] public_name_set skip (migration?): {e}")
     token = _make_customer_token(phone=(cust or {}).get("phone") or ph, line_user_id=lid)
     return {"customer": cust, "token": token}
 
@@ -5667,6 +5679,20 @@ async def verify_otp(body: OTPVerifyBody):
     token = _make_customer_token(phone=phone, line_user_id=(customer or {}).get("line_user_id") or "")
     return {"success": True, "customer": customer, "token": token}
 
+def _mask_name(name: str) -> str:
+    """ปิดชื่อบางส่วนสำหรับหน้า public — เก็บต้นชื่อไว้นิดหน่อย ที่เหลือเป็น •
+    'อนัญญา สมหมาย' → 'อน••• ส.' · 'เปิ้ล' → 'เป•••' · ว่าง → 'ลูกค้า VeLA'"""
+    s = (name or "").strip()
+    if not s:
+        return "ลูกค้า VeLA"
+    parts = s.split()
+    first = parts[0]
+    out = (first[0] + "••") if len(first) <= 2 else (first[:2] + "•••")
+    if len(parts) > 1 and parts[1]:
+        out += " " + parts[1][0] + "."
+    return out
+
+
 @app.get("/leaderboard")
 async def get_leaderboard(limit: int = 10, phone: Optional[str] = None, period: str = "month"):
     """
@@ -5699,16 +5725,16 @@ async def get_leaderboard(limit: int = 10, phone: Optional[str] = None, period: 
         if not p:
             continue
         if p not in totals:
-            totals[p] = {"phone": p, "customer": r.get("customer") or "", "points": 0.0}
+            totals[p] = {"phone": p, "customer": r.get("customer") or "", "points": 0.0, "name_set": False}
         totals[p]["points"] += float(r.get("points") or 0)
         if r.get("customer"):
             totals[p]["customer"] = r["customer"]
 
-    # ดึงชื่อที่แสดงจาก customers table (customers.name ที่ลูกค้าตั้งเอง หรือ display_name จาก LINE)
+    # ดึงชื่อที่แสดงจาก customers table + ว่าลูกค้า "ตั้งชื่อเอง" หรือยัง (public_name_set)
     phones = list(totals.keys())
     if phones:
         try:
-            cust_res = sb.table("customers").select("phone,name,display_name") \
+            cust_res = sb.table("customers").select("phone,name,display_name,public_name_set") \
                 .in_("phone", phones).execute()
             for c in (cust_res.data or []):
                 p = c.get("phone")
@@ -5717,18 +5743,21 @@ async def get_leaderboard(limit: int = 10, phone: Optional[str] = None, period: 
                     display = c.get("name") or c.get("display_name") or totals[p]["customer"]
                     if display:
                         totals[p]["customer"] = display
+                    totals[p]["name_set"] = bool(c.get("public_name_set"))
         except Exception:
+            # ยังไม่รัน migration public_name_set → ถือว่ายังไม่ได้ตั้งเอง = ปิดชื่อไว้ก่อน (ปลอดภัยสุด)
             pass
 
     # จัดอันดับทั้งหมดก่อน (ไม่ตัด limit) เพื่อให้หา rank ของเบอร์เฉพาะได้แม้อยู่นอก top N
     full_ranked = sorted(totals.values(), key=lambda x: x["points"], reverse=True)
 
-    # ชื่อบนหน้า public — โชว์ชื่อที่ลูกค้าตั้งเอง (name/display_name แก้ได้ในหน้าโปรไฟล์)
-    # ไม่โชว์เบอร์โทรเลย (เป็นหน้า public ใครก็เห็น) — ลูกค้าคุมชื่อที่แสดงเองได้
+    # ชื่อบนหน้า public — ลูกค้าตั้งชื่อเอง (public_name_set) โชว์เต็ม · ชื่อ LINE/ชื่อจริง ปิดบางส่วน
+    # ไม่โชว์เบอร์โทรเลย (หน้า public ใครก็เห็น)
     top_n = [
         {
             "rank":     i + 1,
-            "customer": (r["customer"] or "").strip() or "ลูกค้า VeLA",
+            "customer": ((r["customer"] or "").strip() or "ลูกค้า VeLA") if r.get("name_set")
+                        else _mask_name(r["customer"]),
             "points":   round(r["points"], 1),
         }
         for i, r in enumerate(full_ranked[:limit])
