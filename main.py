@@ -3348,6 +3348,54 @@ async def test_sms(body: TestSMSRequest):
     }
 
 
+@app.post("/admin/import-preview")
+async def import_preview(x_api_key: str = Header(default=""), file: UploadFile = File(...)):
+    """Dry-run: อ่านไฟล์ Excel (sheet Orders) แล้วคืน 'แต้มที่จะได้ต่อออเดอร์' โดย "ไม่เขียนอะไรลง DB"
+    ให้ admin ตรวจก่อน import จริง (กันพลาด) · ตัวที่ขึ้น unknown = parser หาขนาดไม่ได้ → แก้ sku_volume"""
+    check_admin_key(x_api_key)
+    if not (file.filename or "").endswith((".xlsx", ".xls")):
+        raise HTTPException(status_code=400, detail="รองรับเฉพาะไฟล์ .xlsx หรือ .xls เท่านั้น")
+    content = await file.read()
+    buf = io.BytesIO(content)
+    xl = pd.ExcelFile(buf)
+    if "Orders" not in xl.sheet_names:
+        raise HTTPException(status_code=400, detail="ไม่พบ sheet 'Orders' ในไฟล์นี้")
+    buf.seek(0)
+    df = pd.read_excel(buf, sheet_name="Orders")
+    sb = get_supabase()
+    items = []
+    total_pts = 0.0
+    unknown_set: dict = {}
+    seen = set()
+    for _, r in df.iterrows():
+        oid = safe_val(r.get("Order ID"))
+        if not oid or str(oid) in seen:
+            continue
+        seen.add(str(oid))
+        sku = safe_val(r.get("SKU")) or ""
+        pts, ml, unk = points_for_order(sb, sku)
+        total_pts += pts
+        for u in unk:
+            unknown_set[u] = unknown_set.get(u, 0) + 1
+        items.append({
+            "order_id": str(oid),
+            "customer": safe_val(r.get("Customer")),
+            "channel":  safe_val(r.get("Channel")),
+            "status":   safe_val(r.get("Status")),
+            "sku":      sku,
+            "qty":      int(r["Qty"]) if pd.notna(r.get("Qty")) else None,
+            "points":   pts,
+            "ml":       ml,
+            "unknown":  unk,
+        })
+    return {
+        "count":        len(items),
+        "total_points": round(total_pts, 1),
+        "unknown":      [{"name": k, "count": v} for k, v in sorted(unknown_set.items(), key=lambda x: -x[1])],
+        "items":        items,
+    }
+
+
 @app.post("/admin/import")
 async def import_excel(x_api_key: str = Header(default=""), file: UploadFile = File(...)):
     """รับไฟล์ Excel แล้ว import orders + shipping + shipments เข้า Supabase"""
