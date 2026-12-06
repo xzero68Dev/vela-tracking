@@ -3697,6 +3697,128 @@ def parse_shopee_sku_ml(sku_str: str) -> int:
     return total_ml
 
 
+# ============================================================
+#  แต้มสะสม เฟส 1 — SKU → ml ผ่านตาราง sku_volume (admin แก้ได้) + fallback ตามแพตเทิร์น
+#  additive: ยังไม่เปลี่ยน _award_points ของเดิม (เฟส 2 ค่อยสลับพร้อม backfill)
+# ============================================================
+_SKU_VOLUME_CACHE = {"at": 0.0, "map": {}}
+_POINT_FLAVORS = ("original", "dark", "honey", "fruity", "nutty", "kyoho", "gesha", "laplae", "ลับแล")
+
+def _norm_sku_key(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").strip().lower())
+
+def _load_sku_volume(sb) -> dict:
+    """map sku_key(lower) -> ml จากตาราง sku_volume (cache 60 วิ) · ว่างถ้ายังไม่รัน migration"""
+    if (time.time() - _SKU_VOLUME_CACHE["at"]) < 60 and _SKU_VOLUME_CACHE["map"]:
+        return _SKU_VOLUME_CACHE["map"]
+    m = {}
+    try:
+        for r in (sb.table("sku_volume").select("sku_key,ml").execute().data or []):
+            k = _norm_sku_key(r.get("sku_key"))
+            if k:
+                m[k] = int(r.get("ml") or 0)
+    except Exception as e:
+        print(f"[sku_volume] load skip (migration?): {e}")
+    _SKU_VOLUME_CACHE["at"] = time.time()
+    _SKU_VOLUME_CACHE["map"] = m
+    return m
+
+def points_for_order(sb, sku_str: str):
+    """คืน (points, ml_total, unknown[]) จาก sku string · อัตรา 100 ml = 1 แต้ม (1L = 10)
+    ลำดับการหา ml ต่อ token: sku_volume → ขนาดในชื่อ (200ml/1L) → รสที่รู้จัก → ไม่งั้น unknown
+    unknown = token ที่หาขนาดไม่ได้และไม่ใช่ RTD → ให้ admin กรอก ml ใน sku_volume"""
+    vol = _load_sku_volume(sb)
+    total_ml = 0
+    unknown = []
+    for raw in re.split(r"[,+/]", str(sku_str or "")):
+        item = raw.strip()
+        if not item:
+            continue
+        mqty = re.search(r"x\s*(\d+)\s*$", item, re.IGNORECASE)
+        qty  = int(mqty.group(1)) if mqty else 1
+        name = (item[:mqty.start()] if mqty else item).strip()
+        low  = name.lower()
+        key  = _norm_sku_key(name)
+        if key in vol:
+            total_ml += vol[key] * qty
+            continue
+        if re.search(r"rtd", low):
+            continue   # RTD ไม่ได้แต้ม (ตามของเดิม) เว้นแต่ admin map ไว้ใน sku_volume
+        msize = re.search(r"(\d+(?:\.\d+)?)\s*(ml|l|มล|ลิตร)\b", low)
+        if msize:
+            num  = float(msize.group(1))
+            unit = msize.group(2)
+            total_ml += (int(num * 1000) if unit in ("l", "ลิตร") else int(num)) * qty
+            continue
+        if re.search(r"cold\s*drip|gesha|kyoho|ขนาดทดลอง", low):
+            total_ml += 200 * qty
+            continue
+        if any(f in low for f in _POINT_FLAVORS):
+            total_ml += 1000 * qty    # รสที่รู้จักแต่ไม่ระบุขนาด = 1L
+            continue
+        unknown.append(name)
+    return (round(total_ml / 100.0, 1), total_ml, unknown)
+
+
+class SkuVolumeBody(BaseModel):
+    sku_key: str
+    ml:      int
+    label:   Optional[str] = None
+
+@app.get("/admin/sku-volume")
+async def admin_sku_volume_list(x_api_key: str = Header(default="")):
+    """ดูตาราง SKU→ml ทั้งหมด (หน้า admin)"""
+    check_admin_key(x_api_key)
+    sb = get_supabase()
+    try:
+        res = sb.table("sku_volume").select("*").order("sku_key").execute()
+        return {"items": res.data or []}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"โหลด sku_volume ไม่ได้ (รัน migration?): {e}")
+
+@app.post("/admin/sku-volume")
+async def admin_sku_volume_upsert(body: SkuVolumeBody, x_api_key: str = Header(default="")):
+    """เพิ่ม/แก้ SKU→ml (คีย์เก็บแบบ normalize lower)"""
+    check_admin_key(x_api_key)
+    key = _norm_sku_key(body.sku_key)
+    if not key or int(body.ml) <= 0:
+        raise HTTPException(status_code=400, detail="ต้องระบุ sku_key และ ml > 0")
+    sb = get_supabase()
+    sb.table("sku_volume").upsert(
+        {"sku_key": key, "ml": int(body.ml), "label": body.label}, on_conflict="sku_key"
+    ).execute()
+    _SKU_VOLUME_CACHE["at"] = 0.0   # ล้าง cache ให้ผลมีผลทันที
+    return {"success": True, "sku_key": key, "ml": int(body.ml)}
+
+@app.delete("/admin/sku-volume")
+async def admin_sku_volume_delete(sku_key: str, x_api_key: str = Header(default="")):
+    check_admin_key(x_api_key)
+    sb = get_supabase()
+    sb.table("sku_volume").delete().eq("sku_key", _norm_sku_key(sku_key)).execute()
+    _SKU_VOLUME_CACHE["at"] = 0.0
+    return {"success": True}
+
+@app.get("/admin/sku-unknown")
+async def admin_sku_unknown(since: str = "2026-09-01", x_api_key: str = Header(default="")):
+    """สแกนออเดอร์ตั้งแต่ since หา token ที่ยังไม่รู้ขนาด (ไม่อยู่ใน sku_volume/ไม่เข้าแพตเทิร์น)
+    คืนรายการ + จำนวนครั้งที่พบ ให้ admin กรอก ml ใน sku_volume"""
+    check_admin_key(x_api_key)
+    sb = get_supabase()
+    freq: dict = {}
+    try:
+        rows = sb.table("orders").select("sku").gte("order_date", since).limit(5000).execute().data or []
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"สแกนออเดอร์ไม่ได้: {e}")
+    for o in rows:
+        _, _, unknown = points_for_order(sb, o.get("sku") or "")
+        for u in unknown:
+            k = u.strip()
+            if k:
+                freq[k] = freq.get(k, 0) + 1
+    items = [{"name": k, "count": v} for k, v in sorted(freq.items(), key=lambda x: -x[1])]
+    return {"unknown": items, "count": len(items), "since": since}
+
+
 # ---- ต้นทุน/บัญชี ออเดอร์เว็บ ----
 COFFEE_COST_1L   = {"ORIGINAL": 89.0, "DARK": 75.60, "HONEY": 97.0, "FRUITY": 109.0, "NUTTY": 122.40}
 COFFEE_COST_DRIP = {"GESHA": 61.20, "KYOHO": 61.20}  # cold drip 200ml
