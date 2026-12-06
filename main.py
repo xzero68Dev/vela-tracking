@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import unicodedata
 import uuid
 import hashlib
 import httpx
@@ -3698,17 +3699,51 @@ def parse_shopee_sku_ml(sku_str: str) -> int:
 
 
 # ============================================================
-#  แต้มสะสม เฟส 1 — SKU → ml ผ่านตาราง sku_volume (admin แก้ได้) + fallback ตามแพตเทิร์น
+#  แต้มสะสม เฟส 1 — SKU → ml ผ่านตาราง sku_volume (admin แก้ได้) + parser รองรับฟอร์แมต Shopee จริง
 #  additive: ยังไม่เปลี่ยน _award_points ของเดิม (เฟส 2 ค่อยสลับพร้อม backfill)
+#  รองรับ: qty ด้วย × หรือ x · ตัวคั่น + , / · ชุดทดลอง (200ml ต่อรส) · RTD (คิดตาม ml) ·
+#          วงเล็บหมายเหตุ (ตัดทิ้ง) · ตัวย่อรส (Hon/Nut/Fru) · cold drip = 200ml
 # ============================================================
 _SKU_VOLUME_CACHE = {"at": 0.0, "map": {}}
-_POINT_FLAVORS = ("original", "dark", "honey", "fruity", "nutty", "kyoho", "gesha", "laplae", "ลับแล")
+
+def _nfc(x: str) -> str:
+    return unicodedata.normalize("NFC", x or "")
+
+_P_CHUD = _nfc("ชุดทดลอง")   # ชุดทดลอง (trial set)
+_P_TOD  = _nfc("ทดลอง")      # ทดลอง / ขนาดทดลอง
+
+# รส + ตัวย่อ (เรียงยาว→สั้น กัน match ผิด) → ชื่อรสมาตรฐาน
+_FLAVOR_ALIASES = [
+    ("lap lae", "laplae"), ("นัทตี้", "nutty"), ("ลับแล", "laplae"), ("nutty milk", "nutty"),
+    ("original", "original"), ("ori", "original"),
+    ("dark", "dark"), ("dar", "dark"),
+    ("honey", "honey"), ("hon", "honey"),
+    ("fruity", "fruity"), ("fruit", "fruity"), ("fru", "fruity"),
+    ("nutty", "nutty"), ("nut", "nutty"),
+    ("kyoho", "kyoho"), ("gesha", "gesha"), ("laplae", "laplae"),
+]
 
 def _norm_sku_key(s: str) -> str:
-    return re.sub(r"\s+", " ", (s or "").strip().lower())
+    return re.sub(r"\s+", " ", _nfc(s).strip().lower())
+
+def _detect_flavor(low: str):
+    for alias, fl in _FLAVOR_ALIASES:
+        if " " in alias or not alias.isascii():
+            if alias in low:
+                return fl
+        elif re.search(r"(?<![a-z])" + re.escape(alias) + r"(?![a-z])", low):
+            return fl
+    return None
+
+def _parse_size_ml(low: str):
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(ml|l|มล|ลิตร)\b", low)
+    if not m:
+        return None
+    num, unit = float(m.group(1)), m.group(2)
+    return int(num * 1000) if unit in ("l", "ลิตร") else int(num)
 
 def _load_sku_volume(sb) -> dict:
-    """map sku_key(lower) -> ml จากตาราง sku_volume (cache 60 วิ) · ว่างถ้ายังไม่รัน migration"""
+    """map sku_key(lower,nfc) -> ml จากตาราง sku_volume (cache 60 วิ) · ว่างถ้ายังไม่รัน migration"""
     if (time.time() - _SKU_VOLUME_CACHE["at"]) < 60 and _SKU_VOLUME_CACHE["map"]:
         return _SKU_VOLUME_CACHE["map"]
     m = {}
@@ -3725,36 +3760,53 @@ def _load_sku_volume(sb) -> dict:
 
 def points_for_order(sb, sku_str: str):
     """คืน (points, ml_total, unknown[]) จาก sku string · อัตรา 100 ml = 1 แต้ม (1L = 10)
-    ลำดับการหา ml ต่อ token: sku_volume → ขนาดในชื่อ (200ml/1L) → รสที่รู้จัก → ไม่งั้น unknown
-    unknown = token ที่หาขนาดไม่ได้และไม่ใช่ RTD → ให้ admin กรอก ml ใน sku_volume"""
+    ต่อ token: ขนาดในชื่อ → ทดลอง/cold drip (200) → รส (ชุดทดลอง=200/ปกติ=1L) → sku_volume (admin map) → unknown
+    ทั้งสตริง match sku_volume ได้ด้วย (admin map สตริงแปลกๆ ทั้งก้อน) · RTD คิดตาม ml"""
     vol = _load_sku_volume(sb)
+    s = _nfc(str(sku_str or "").strip())
+    if not s:
+        return (0.0, 0, [])
+    if _norm_sku_key(s) in vol:   # admin map ทั้งสตริง
+        ml = vol[_norm_sku_key(s)]
+        return (round(ml / 100.0, 1), ml, [])
+    # ชุดทดลอง: ถ้า "ทั้งก้อนเป็นชุดทดลอง" (ขึ้นต้นด้วย ชุดทดลอง/ทดลอง) → รสเปล่า = 200ml
+    set_ml = None
+    lead = s.lstrip()
+    if lead.startswith(_P_CHUD) or lead.startswith(_P_TOD):
+        mset = re.search(_P_CHUD + r"\s*(\d+)\s*ml", s)
+        set_ml = int(mset.group(1)) if mset else 200
+    t = s.replace("×", "x").replace("✕", "x")
+    t = re.sub(r"\([^()]*\)", " ", t)   # ตัดวงเล็บหมายเหตุ เช่น (Honey Process) (4+1) (Ready listing)
     total_ml = 0
     unknown = []
-    for raw in re.split(r"[,+/]", str(sku_str or "")):
+    for raw in re.split(r"[+,/\n]", t):
         item = raw.strip()
         if not item:
             continue
-        mqty = re.search(r"x\s*(\d+)\s*$", item, re.IGNORECASE)
-        qty  = int(mqty.group(1)) if mqty else 1
-        name = (item[:mqty.start()] if mqty else item).strip()
-        low  = name.lower()
-        key  = _norm_sku_key(name)
-        if key in vol:
+        mq = re.search(r"x\s*(\d+)\s*$", item, re.IGNORECASE)
+        qty  = int(mq.group(1)) if mq else 1
+        name = (item[:mq.start()] if mq else item).strip()
+        if not name:
+            continue
+        low = name.lower()
+        key = _norm_sku_key(name)
+        size = _parse_size_ml(low)
+        if size is not None:
+            total_ml += size * qty
+            continue
+        if _P_TOD in name:
+            total_ml += 200 * qty    # ขนาดทดลอง = 200ml
+            continue
+        if "cold drip" in low or "cold-drip" in low:
+            total_ml += 200 * qty    # cold drip = 200ml (Kyoho/Gesha/Lap Lae premium)
+            continue
+        fl = _detect_flavor(low)
+        if fl is not None:
+            base = 200 if fl in ("kyoho", "gesha") else (set_ml if set_ml else 1000)
+            total_ml += base * qty
+            continue
+        if key in vol:   # admin map token แปลกๆ (fallback ท้ายสุด)
             total_ml += vol[key] * qty
-            continue
-        if re.search(r"rtd", low):
-            continue   # RTD ไม่ได้แต้ม (ตามของเดิม) เว้นแต่ admin map ไว้ใน sku_volume
-        msize = re.search(r"(\d+(?:\.\d+)?)\s*(ml|l|มล|ลิตร)\b", low)
-        if msize:
-            num  = float(msize.group(1))
-            unit = msize.group(2)
-            total_ml += (int(num * 1000) if unit in ("l", "ลิตร") else int(num)) * qty
-            continue
-        if re.search(r"cold\s*drip|gesha|kyoho|ขนาดทดลอง", low):
-            total_ml += 200 * qty
-            continue
-        if any(f in low for f in _POINT_FLAVORS):
-            total_ml += 1000 * qty    # รสที่รู้จักแต่ไม่ระบุขนาด = 1L
             continue
         unknown.append(name)
     return (round(total_ml / 100.0, 1), total_ml, unknown)
