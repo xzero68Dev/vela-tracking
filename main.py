@@ -302,11 +302,19 @@ async def _notify_customer(sb, order_id: str, phone: str, customer: str,
 # ---- Token cache ----
 _token_cache: dict = {"token": None, "expires_at": 0}
 
-# ---- Supabase client ----
+# ---- Supabase client (singleton) ----
+# สร้าง client ครั้งเดียวแล้ว reuse — เดิมสร้างใหม่ทุก request ทำให้เปิด TLS connection ใหม่
+# ไป Supabase ทุกครั้ง (+~1-2s ต่อ request) · ใช้ตัวเดียวร่วมกัน = reuse connection pool เร็วขึ้นมาก
+# ปลอดภัยเพราะใช้ service_role key คงที่ ไม่มีการ set auth/token ต่อ request (httpx.Client thread-safe)
+_supabase_client: Optional[Client] = None
+
 def get_supabase() -> Client:
-    """ใช้ service role key เพื่อ bypass RLS (backend only)"""
-    key = SUPABASE_SERVICE_KEY if SUPABASE_SERVICE_KEY else SUPABASE_KEY
-    return create_client(SUPABASE_URL, key)
+    """ใช้ service role key เพื่อ bypass RLS (backend only) · singleton + reuse connection"""
+    global _supabase_client
+    if _supabase_client is None:
+        key = SUPABASE_SERVICE_KEY if SUPABASE_SERVICE_KEY else SUPABASE_KEY
+        _supabase_client = create_client(SUPABASE_URL, key)
+    return _supabase_client
 
 # ---- Status mapping ----
 STATUS_MAP = {
