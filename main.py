@@ -6092,47 +6092,76 @@ async def get_leaderboard(limit: int = 10, phone: Optional[str] = None, period: 
 
     # รวมทุกช่องทาง (เว็บ + Shopee + line) ตาม "เบอร์ 9 หลักท้าย" (phone9)
     # อันดับเดือน = แต้มที่ได้/หักคืนในเดือนนั้น (ไม่รวม redeem/adjust) · ตลอดกาล = ยอดคงเหลือ (ทุก kind)
-    q = sb.table("point_ledger").select("phone,phone9,customer,points,order_date,kind")
-    if not all_time:
-        q = q.gte("order_date", month_start)
-    data = (q.execute().data) or []
+    #
+    # รวมแต้มฝั่ง DB (SQL function) — เร็วกว่ามาก + ได้ครบทุกแถว ไม่ติดเพดาน 1000 แถวของ PostgREST
+    # ถ้า RPC ยังไม่ถูก migrate (deploy ก่อน run SQL) → fallback ไปรวมใน Python แบบเดิม (ช้าแต่ไม่พัง)
+    totals_rows = None
+    try:
+        rpc_res = sb.rpc("vela_leaderboard_totals", {"p_period": "all" if all_time else "month"}).execute()
+        totals_rows = rpc_res.data
+    except Exception as e:
+        print(f"[leaderboard] rpc fallback (python aggregate): {e}")
+        totals_rows = None
 
-    totals: dict[str, dict] = {}
-    for r in data:
-        kind = r.get("kind") or "earn"
-        if not all_time and kind in ("redeem", "adjust"):
-            continue   # อันดับเดือนไม่รวมการแลก/ปรับมือ (ให้สะท้อน "ปริมาณที่สั่ง")
-        p9 = r.get("phone9") or _p9(r.get("phone"))
-        if not p9:
-            continue
-        t = totals.get(p9)
-        if t is None:
-            t = {"phone9": p9, "phone": r.get("phone") or "", "customer": r.get("customer") or "", "points": 0.0, "name_set": False}
-            totals[p9] = t
-        t["points"] += float(r.get("points") or 0)
-        if r.get("customer"):
-            t["customer"] = r["customer"]
-        if not t.get("phone") and r.get("phone"):
-            t["phone"] = r["phone"]
+    if totals_rows is not None:
+        full_ranked = [
+            r for r in sorted(
+                (
+                    {
+                        "phone9":   row.get("phone9"),
+                        "customer": (row.get("customer") or ""),
+                        "points":   float(row.get("points") or 0),
+                        "name_set": bool(row.get("name_set")),
+                    }
+                    for row in totals_rows
+                ),
+                key=lambda x: x["points"], reverse=True,
+            )
+            if r["points"] > 0
+        ]
+    else:
+        # ---- fallback: รวมใน Python (โค้ดเดิม) ----
+        q = sb.table("point_ledger").select("phone,phone9,customer,points,order_date,kind")
+        if not all_time:
+            q = q.gte("order_date", month_start)
+        data = (q.execute().data) or []
 
-    # ชื่อ + public_name_set จาก customers (จับคู่ด้วยเบอร์ตัวแทนของแต่ละ phone9)
-    rep_phones = [t["phone"] for t in totals.values() if t.get("phone")]
-    if rep_phones:
-        try:
-            cust_res = sb.table("customers").select("phone,name,display_name,public_name_set").in_("phone", rep_phones).execute()
-            by_p9 = {_p9(c.get("phone")): c for c in (cust_res.data or [])}
-            for p9, t in totals.items():
-                c = by_p9.get(p9)
-                if c:
-                    display = c.get("name") or c.get("display_name") or t["customer"]
-                    if display:
-                        t["customer"] = display
-                    t["name_set"] = bool(c.get("public_name_set"))
-        except Exception:
-            pass
+        totals: dict[str, dict] = {}
+        for r in data:
+            kind = r.get("kind") or "earn"
+            if not all_time and kind in ("redeem", "adjust"):
+                continue   # อันดับเดือนไม่รวมการแลก/ปรับมือ (ให้สะท้อน "ปริมาณที่สั่ง")
+            p9 = r.get("phone9") or _p9(r.get("phone"))
+            if not p9:
+                continue
+            t = totals.get(p9)
+            if t is None:
+                t = {"phone9": p9, "phone": r.get("phone") or "", "customer": r.get("customer") or "", "points": 0.0, "name_set": False}
+                totals[p9] = t
+            t["points"] += float(r.get("points") or 0)
+            if r.get("customer"):
+                t["customer"] = r["customer"]
+            if not t.get("phone") and r.get("phone"):
+                t["phone"] = r["phone"]
 
-    # จัดอันดับ (เฉพาะคะแนน > 0) — ไม่ตัด limit เพื่อหา rank ของเบอร์เฉพาะได้
-    full_ranked = [r for r in sorted(totals.values(), key=lambda x: x["points"], reverse=True) if r["points"] > 0]
+        # ชื่อ + public_name_set จาก customers (จับคู่ด้วยเบอร์ตัวแทนของแต่ละ phone9)
+        rep_phones = [t["phone"] for t in totals.values() if t.get("phone")]
+        if rep_phones:
+            try:
+                cust_res = sb.table("customers").select("phone,name,display_name,public_name_set").in_("phone", rep_phones).execute()
+                by_p9 = {_p9(c.get("phone")): c for c in (cust_res.data or [])}
+                for p9, t in totals.items():
+                    c = by_p9.get(p9)
+                    if c:
+                        display = c.get("name") or c.get("display_name") or t["customer"]
+                        if display:
+                            t["customer"] = display
+                        t["name_set"] = bool(c.get("public_name_set"))
+            except Exception:
+                pass
+
+        # จัดอันดับ (เฉพาะคะแนน > 0) — ไม่ตัด limit เพื่อหา rank ของเบอร์เฉพาะได้
+        full_ranked = [r for r in sorted(totals.values(), key=lambda x: x["points"], reverse=True) if r["points"] > 0]
 
     # ชื่อบนหน้า public — ลูกค้าตั้งชื่อเอง (public_name_set) โชว์เต็ม · ชื่อ LINE/ชื่อจริง ปิดบางส่วน
     # ไม่โชว์เบอร์โทรเลย (หน้า public ใครก็เห็น)
@@ -6172,12 +6201,26 @@ async def get_leaderboard(limit: int = 10, phone: Optional[str] = None, period: 
         response["me"] = my_rank  # None ถ้าเบอร์นี้ยังไม่มี point เดือนนี้
 
         # ยอดแต้มคงเหลือตลอดกาล = ผลรวมทุก kind ของ phone9 นี้ (earn − redeem − reverse + adjust)
+        # ใช้ SQL function (เร็ว ใช้ index phone9) — fallback เป็น query เดิมถ้า RPC ยังไม่ถูก migrate
+        total_all = None
         try:
-            all_rows = sb.table("point_ledger").select("points").eq("phone9", my9).execute()
-            total_all = sum(float(r.get("points") or 0) for r in (all_rows.data or []))
-            response["total_points_all_time"] = round(total_all, 1)
-        except Exception:
-            response["total_points_all_time"] = 0.0
+            bal = sb.rpc("vela_points_balance", {"p_phone9": my9}).execute()
+            val = bal.data
+            if isinstance(val, list):
+                val = val[0] if val else 0
+            if isinstance(val, dict):
+                val = next(iter(val.values()), 0) if val else 0
+            total_all = float(val or 0)
+        except Exception as e:
+            print(f"[leaderboard] balance rpc fallback: {e}")
+            total_all = None
+        if total_all is None:
+            try:
+                all_rows = sb.table("point_ledger").select("points").eq("phone9", my9).execute()
+                total_all = sum(float(r.get("points") or 0) for r in (all_rows.data or []))
+            except Exception:
+                total_all = 0.0
+        response["total_points_all_time"] = round(total_all, 1)
 
     return response
 
