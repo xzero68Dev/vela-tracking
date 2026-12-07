@@ -1051,9 +1051,15 @@ async def run_cron():
                 try:
                     sr = sb.table("shipping").select("order_id").eq("tracking", barcode).execute()
                     if sr.data:
+                        _oid_done = sr.data[0]["order_id"]
                         order_new_status = "ตีกลับ" if status == "returned" else "จัดส่งสำเร็จ"
-                        sb.table("orders").update({"status": order_new_status}).eq("order_id", sr.data[0]["order_id"]).execute()
-                        print(f"[cron] link → order {sr.data[0]['order_id']} = {order_new_status}")
+                        sb.table("orders").update({"status": order_new_status}).eq("order_id", _oid_done).execute()
+                        print(f"[cron] link → order {_oid_done} = {order_new_status}")
+                        # ส่งถึงแล้ว → ให้แต้มทุกช่องทาง (idempotent) · ตีกลับ → หักแต้มคืนอัตโนมัติ
+                        if status == "returned":
+                            _reverse_points(sb, _oid_done, "พัสดุตีกลับ")
+                        else:
+                            _award_points_delivered(sb, _oid_done)
                 except Exception as e:
                     print(f"[cron] link order status error: {e}")
             # พัสดุเริ่มเคลื่อนไหว (ขนส่ง scan รับพัสดุจริง) → ออเดอร์ที่ยัง "เตรียมจัดส่ง" เลื่อนเป็น "จัดส่งแล้ว"
@@ -3492,6 +3498,21 @@ async def import_excel(x_api_key: str = Header(default=""), file: UploadFile = F
         for i in range(0, len(point_rows), 50):
             sb.table("point_ledger").upsert(point_rows[i:i+50], on_conflict="order_id").execute()
     stats["points"] = len(point_rows)
+
+    # เฟส 2: ให้แต้มออเดอร์ที่ "ส่งถึงแล้ว" ทุกช่องทาง (รวม Shopee) — idempotent ใช้ points_for_order
+    # ครอบคลุม Shopee ที่ import มาแบบ delivered แล้ว (ที่ cron tracking ไม่ได้ trigger)
+    awarded_delivered = 0
+    reversed_cnt = 0
+    for row in order_rows:
+        st = row.get("status")
+        if st == "จัดส่งสำเร็จ":
+            if _award_points_delivered(sb, row["order_id"]) > 0:
+                awarded_delivered += 1
+        elif st == "ตีกลับ":   # ตีกลับ → หักแต้มคืน (idempotent)
+            if _reverse_points(sb, row["order_id"], "พัสดุตีกลับ") > 0:
+                reversed_cnt += 1
+    stats["points_delivered"] = awarded_delivered
+    stats["points_reversed"]  = reversed_cnt
     if skipped_no_date:
         print(f"[point_ledger] ข้าม {skipped_no_date} order ที่ไม่มี order_date ที่ถูกต้อง")
     if skipped_unpaid:
@@ -5099,6 +5120,115 @@ async def _award_points(sb, order_id: str):
             print(f"[point_ledger] {order_id}: {e}")
 
 
+def _award_points_delivered(sb, order_id: str) -> float:
+    """ให้แต้มตอนออเดอร์ 'ส่งถึงแล้ว' — ทุกช่องทาง (web/shopee/line) · idempotent (เช็คแถว earn เดิม)
+    ใช้ points_for_order (parser รองรับ Shopee) · ผูกเบอร์ด้วย _loyalty_identity · คืนแต้มที่ให้ (0 ถ้าไม่ให้)"""
+    try:
+        res = sb.table("orders").select("*").eq("order_id", order_id).execute()
+        if not res.data:
+            return 0.0
+        o = res.data[0]
+        # มีแถว earn แล้ว → ข้าม (กันซ้ำ และกันทับกรณีเคยหักคืน)
+        ex = sb.table("point_ledger").select("order_id").eq("order_id", order_id).eq("kind", "earn").limit(1).execute()
+        if ex.data:
+            return 0.0
+        phone, customer = _loyalty_identity(sb, o)
+        phone = (phone or "").strip()
+        if not phone or phone == "-":
+            return 0.0
+        pts, ml, _unknown = points_for_order(sb, o.get("sku") or "")
+        if pts <= 0:
+            return 0.0
+        sb.table("point_ledger").insert({
+            "order_id":   order_id,
+            "phone":      phone,
+            "customer":   customer,
+            "channel":    o.get("channel") or "shopee",
+            "kind":       "earn",
+            "ml_total":   ml,
+            "points":     pts,
+            "order_date": o.get("order_date") or datetime.utcnow().strftime("%Y-%m-%d"),
+        }).execute()
+        print(f"[points] earn {order_id} +{pts} ({o.get('channel') or 'shopee'}, delivered)")
+        return pts
+    except Exception as e:
+        print(f"[points] award delivered error {order_id}: {e}")
+        return 0.0
+
+
+def _reverse_points(sb, order_id: str, reason: str = "พัสดุตีกลับ/คืนเงิน") -> float:
+    """หักแต้มคืนเมื่อออเดอร์ตีกลับ/คืนเงิน — insert แถว reverse (ลบ) เท่ากับ earn ของออเดอร์นั้น
+    idempotent: ใช้ order_id 'rev-<oid>' (ไม่ชน unique เดิม) · คืนจำนวนแต้มที่หัก"""
+    try:
+        er = sb.table("point_ledger").select("*").eq("order_id", order_id).eq("kind", "earn").limit(1).execute()
+        if not er.data:
+            return 0.0   # ไม่เคยได้แต้ม → ไม่ต้องหัก
+        e = er.data[0]
+        pts = float(e.get("points") or 0)
+        if pts <= 0:
+            return 0.0
+        rev_id = f"rev-{order_id}"
+        ex = sb.table("point_ledger").select("order_id").eq("order_id", rev_id).limit(1).execute()
+        if ex.data:
+            return 0.0   # หักคืนไปแล้ว
+        sb.table("point_ledger").insert({
+            "order_id":   rev_id,
+            "phone":      e.get("phone"),
+            "customer":   e.get("customer"),
+            "channel":    e.get("channel"),
+            "kind":       "reverse",
+            "ml_total":   -(int(e.get("ml_total") or 0)),
+            "points":     -pts,
+            "order_date": datetime.utcnow().strftime("%Y-%m-%d"),
+            "note":       reason,
+        }).execute()
+        print(f"[points] reverse {order_id} -{pts} ({reason})")
+        return pts
+    except Exception as ex:
+        print(f"[points] reverse error {order_id}: {ex}")
+        return 0.0
+
+
+class PointsAdjustBody(BaseModel):
+    phone:  str
+    delta:  float            # + เพิ่ม / − ลด
+    reason: str              # บังคับใส่เหตุผล
+
+@app.post("/admin/points/adjust")
+async def admin_points_adjust(body: PointsAdjustBody, x_api_key: str = Header(default="")):
+    """ปรับแต้มลูกค้าด้วยมือ (admin) — บังคับใส่เหตุผล · บันทึกเป็นแถว kind='adjust'"""
+    check_admin_key(x_api_key)
+    ph = _norm_phone(body.phone or "")
+    reason = (body.reason or "").strip()
+    if not ph:
+        raise HTTPException(status_code=400, detail="ต้องระบุเบอร์")
+    if not reason:
+        raise HTTPException(status_code=400, detail="ต้องระบุเหตุผล")
+    if not body.delta:
+        raise HTTPException(status_code=400, detail="delta ต้องไม่เป็น 0")
+    import secrets as _sx
+    sb = get_supabase()
+    sb.table("point_ledger").insert({
+        "order_id":   f"adj-{_sx.token_hex(6)}",
+        "phone":      ph,
+        "customer":   "",
+        "channel":    "admin",
+        "kind":       "adjust",
+        "ml_total":   0,
+        "points":     round(float(body.delta), 1),
+        "order_date": datetime.utcnow().strftime("%Y-%m-%d"),
+        "note":       reason,
+    }).execute()
+    return {"success": True, "phone": ph, "delta": round(float(body.delta), 1), "reason": reason}
+
+@app.post("/admin/points/reverse")
+async def admin_points_reverse(order_id: str, reason: str = "คืนเงิน/ยกเลิก (admin)", x_api_key: str = Header(default="")):
+    """หักแต้มคืนของออเดอร์ด้วยมือ (เช่น refund ที่ระบบมองไม่เห็น)"""
+    check_admin_key(x_api_key)
+    pts = _reverse_points(get_supabase(), (order_id or "").strip(), reason)
+    return {"success": True, "order_id": order_id, "reversed_points": pts}
+
+
 @app.post("/admin/backfill-points")
 async def backfill_points(x_api_key: str = Header(default="")):
     """คำนวณแต้มย้อนหลังให้ออเดอร์เว็บที่ชำระแล้วทุกใบ (idempotent — รันซ้ำได้ ไม่ซ้ำแต้ม)
@@ -5117,6 +5247,31 @@ async def backfill_points(x_api_key: str = Header(default="")):
             print(f"[backfill-points] {oid}: {e}")
     print(f"[backfill-points] เช็ค {len(order_ids)} ออเดอร์เว็บที่ชำระแล้ว")
     return {"success": True, "checked": len(order_ids), "processed": processed}
+
+
+@app.post("/admin/backfill-points-all")
+async def backfill_points_all(since: str = "2026-09-01", x_api_key: str = Header(default="")):
+    """backfill แต้มย้อนหลัง "ทุกช่องทาง" (รวม Shopee) ให้ออเดอร์ที่ส่งถึงแล้วตั้งแต่ since
+    additive + idempotent (ข้ามถ้ามี earn แล้ว ไม่ลบของเดิม) · ใช้ points_for_order · ตีกลับ → หักคืน"""
+    check_admin_key(x_api_key)
+    sb = get_supabase()
+    done = sb.table("orders").select("order_id").gte("order_date", since).eq("status", "จัดส่งสำเร็จ").execute()
+    rows = done.data or []
+    awarded = 0
+    total = 0.0
+    for r in rows:
+        pts = _award_points_delivered(sb, r["order_id"])
+        if pts > 0:
+            awarded += 1
+            total += pts
+    rev = sb.table("orders").select("order_id").gte("order_date", since).eq("status", "ตีกลับ").execute()
+    reversed_cnt = 0
+    for r in (rev.data or []):
+        if _reverse_points(sb, r["order_id"], "พัสดุตีกลับ (backfill)") > 0:
+            reversed_cnt += 1
+    print(f"[backfill-all] delivered {len(rows)} → awarded {awarded} (+{round(total,1)}) · reversed {reversed_cnt}")
+    return {"success": True, "since": since, "delivered_checked": len(rows),
+            "awarded": awarded, "points_added": round(total, 1), "reversed": reversed_cnt}
 
 
 async def confirm_payment(order_id: str, x_api_key: str = Header(default="")):
@@ -5931,47 +6086,53 @@ async def get_leaderboard(limit: int = 10, phone: Optional[str] = None, period: 
     month_start = today.strftime("%Y-%m-01")
     all_time = (period == "all")
 
-    q = sb.table("point_ledger") \
-        .select("phone,customer,points,order_date") \
-        .eq("channel", "web")
+    def _p9(p):
+        d = re.sub(r"\D", "", str(p or ""))
+        return d[-9:] if len(d) >= 9 else d
+
+    # รวมทุกช่องทาง (เว็บ + Shopee + line) ตาม "เบอร์ 9 หลักท้าย" (phone9)
+    # อันดับเดือน = แต้มที่ได้/หักคืนในเดือนนั้น (ไม่รวม redeem/adjust) · ตลอดกาล = ยอดคงเหลือ (ทุก kind)
+    q = sb.table("point_ledger").select("phone,phone9,customer,points,order_date,kind")
     if not all_time:
         q = q.gte("order_date", month_start)
-    rows = q.execute()
+    data = (q.execute().data) or []
 
-    data = rows.data or []
-
-    # รวม point ตามเบอร์โทร (group by ทำใน Python เพราะข้อมูลไม่เยอะ)
     totals: dict[str, dict] = {}
     for r in data:
-        p = r.get("phone")
-        if not p:
+        kind = r.get("kind") or "earn"
+        if not all_time and kind in ("redeem", "adjust"):
+            continue   # อันดับเดือนไม่รวมการแลก/ปรับมือ (ให้สะท้อน "ปริมาณที่สั่ง")
+        p9 = r.get("phone9") or _p9(r.get("phone"))
+        if not p9:
             continue
-        if p not in totals:
-            totals[p] = {"phone": p, "customer": r.get("customer") or "", "points": 0.0, "name_set": False}
-        totals[p]["points"] += float(r.get("points") or 0)
+        t = totals.get(p9)
+        if t is None:
+            t = {"phone9": p9, "phone": r.get("phone") or "", "customer": r.get("customer") or "", "points": 0.0, "name_set": False}
+            totals[p9] = t
+        t["points"] += float(r.get("points") or 0)
         if r.get("customer"):
-            totals[p]["customer"] = r["customer"]
+            t["customer"] = r["customer"]
+        if not t.get("phone") and r.get("phone"):
+            t["phone"] = r["phone"]
 
-    # ดึงชื่อที่แสดงจาก customers table + ว่าลูกค้า "ตั้งชื่อเอง" หรือยัง (public_name_set)
-    phones = list(totals.keys())
-    if phones:
+    # ชื่อ + public_name_set จาก customers (จับคู่ด้วยเบอร์ตัวแทนของแต่ละ phone9)
+    rep_phones = [t["phone"] for t in totals.values() if t.get("phone")]
+    if rep_phones:
         try:
-            cust_res = sb.table("customers").select("phone,name,display_name,public_name_set") \
-                .in_("phone", phones).execute()
-            for c in (cust_res.data or []):
-                p = c.get("phone")
-                if p and p in totals:
-                    # ใช้ customers.name ถ้ามี (ลูกค้าตั้งเอง) ไม่งั้นใช้ display_name (LINE)
-                    display = c.get("name") or c.get("display_name") or totals[p]["customer"]
+            cust_res = sb.table("customers").select("phone,name,display_name,public_name_set").in_("phone", rep_phones).execute()
+            by_p9 = {_p9(c.get("phone")): c for c in (cust_res.data or [])}
+            for p9, t in totals.items():
+                c = by_p9.get(p9)
+                if c:
+                    display = c.get("name") or c.get("display_name") or t["customer"]
                     if display:
-                        totals[p]["customer"] = display
-                    totals[p]["name_set"] = bool(c.get("public_name_set"))
+                        t["customer"] = display
+                    t["name_set"] = bool(c.get("public_name_set"))
         except Exception:
-            # ยังไม่รัน migration public_name_set → ถือว่ายังไม่ได้ตั้งเอง = ปิดชื่อไว้ก่อน (ปลอดภัยสุด)
             pass
 
-    # จัดอันดับทั้งหมดก่อน (ไม่ตัด limit) เพื่อให้หา rank ของเบอร์เฉพาะได้แม้อยู่นอก top N
-    full_ranked = sorted(totals.values(), key=lambda x: x["points"], reverse=True)
+    # จัดอันดับ (เฉพาะคะแนน > 0) — ไม่ตัด limit เพื่อหา rank ของเบอร์เฉพาะได้
+    full_ranked = [r for r in sorted(totals.values(), key=lambda x: x["points"], reverse=True) if r["points"] > 0]
 
     # ชื่อบนหน้า public — ลูกค้าตั้งชื่อเอง (public_name_set) โชว์เต็ม · ชื่อ LINE/ชื่อจริง ปิดบางส่วน
     # ไม่โชว์เบอร์โทรเลย (หน้า public ใครก็เห็น)
@@ -6002,23 +6163,21 @@ async def get_leaderboard(limit: int = 10, phone: Optional[str] = None, period: 
 
     # ถ้าระบุเบอร์ — หา rank จริงของเบอร์นั้นในทั้งหมด (ไม่จำกัดแค่ top N)
     if phone:
+        my9 = _p9(phone)
         my_rank = None
         for i, r in enumerate(full_ranked):
-            if r["phone"] == phone:
-                my_rank = {
-                    "rank":   i + 1,
-                    "points": round(r["points"], 1),
-                }
+            if r["phone9"] == my9:
+                my_rank = {"rank": i + 1, "points": round(r["points"], 1)}
                 break
         response["me"] = my_rank  # None ถ้าเบอร์นี้ยังไม่มี point เดือนนี้
 
-        # point สะสมทั้งหมดตลอดกาล (ไม่กรองตามเดือน)
-        all_rows = sb.table("point_ledger") \
-            .select("points") \
-            .eq("phone", phone) \
-            .execute()
-        total_all = sum(float(r.get("points") or 0) for r in (all_rows.data or []))
-        response["total_points_all_time"] = round(total_all, 1)
+        # ยอดแต้มคงเหลือตลอดกาล = ผลรวมทุก kind ของ phone9 นี้ (earn − redeem − reverse + adjust)
+        try:
+            all_rows = sb.table("point_ledger").select("points").eq("phone9", my9).execute()
+            total_all = sum(float(r.get("points") or 0) for r in (all_rows.data or []))
+            response["total_points_all_time"] = round(total_all, 1)
+        except Exception:
+            response["total_points_all_time"] = 0.0
 
     return response
 
