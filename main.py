@@ -59,6 +59,9 @@ LINE_TEMPLATES = {
 
 
 ADMIN_LINE_USER_ID = os.getenv("ADMIN_LINE_USER_ID", "U28d1b5573f79da2f3ff3f52ccc1fcf1c")
+# เบอร์มือถือเจ้าของร้าน — ใช้รับ SMS เตือนออเดอร์เมื่อ LINE ส่งไม่สำเร็จ (เช่น โควตา LINE เต็ม)
+# default = เบอร์ร้าน · ตั้ง env ADMIN_SMS_PHONE เป็นเบอร์มือถือจริงได้โดยไม่ต้องแก้โค้ด
+ADMIN_SMS_PHONE = os.getenv("ADMIN_SMS_PHONE", "0906980460").strip()
 ALERT_STATUSES = {"returned", "problem"}
 
 async def send_line_notify(line_user_id: str, message: str, barcode: str = "", status: str = "", customer: str = "", phone: str = "", image_url: str = ""):
@@ -102,6 +105,19 @@ async def send_line_notify(line_user_id: str, message: str, barcode: str = "", s
 
     if not success and last_detail:
         print(f"[LINE] ✗ ยอมแพ้หลังลอง {MAX_ATTEMPTS} ครั้ง: {last_detail}")
+
+    # Fallback เตือนเจ้าของร้าน: ถ้านี่คือการแจ้งเตือน "เจ้าของ" (ADMIN_LINE_USER_ID) แล้ว LINE ส่งไม่สำเร็จ
+    # (ที่พบบ่อย = โควตา LINE เต็ม 429 "monthly limit") → เด้ง SMS หาเจ้าของแทน จะได้ไม่พลาดออเดอร์
+    # (ลูกค้ามี SMS fallback แยกอยู่แล้วใน notify flow — อันนี้สำหรับเจ้าของโดยเฉพาะ)
+    if (not success) and ADMIN_LINE_USER_ID and line_user_id == ADMIN_LINE_USER_ID and ADMIN_SMS_PHONE:
+        try:
+            _msg = (message or "").strip()
+            _first = _msg.splitlines()[0] if _msg else "มีการแจ้งเตือนใหม่"
+            sms_text = ("VeLA แจ้งเตือน: " + _first)[:160]
+            ok_sms = await send_sms(ADMIN_SMS_PHONE, sms_text, force=True)
+            print(f"[admin-notify] LINE ล้มเหลว → ส่ง SMS หาเจ้าของ ...{ADMIN_SMS_PHONE[-4:]}: {'OK' if ok_sms else 'FAIL'}")
+        except Exception as e:
+            print(f"[admin-notify] SMS fallback error: {e}")
 
     # log ลง sms_logs (ครั้งเดียวหลังจบ retry)
     if barcode and status:
