@@ -1565,6 +1565,55 @@ async def my_orders(phone: str, limit: int = 20, x_auth_token: str = Header(defa
     return {"orders": orders, "count": len(orders)}
 
 
+_POINT_KIND_LABEL = {
+    "earn":    "ได้แต้มจากออเดอร์",
+    "redeem":  "แลกของรางวัล",
+    "reverse": "หักแต้มคืน (ตีกลับ/คืนเงิน)",
+    "adjust":  "ปรับแต้มโดยร้าน",
+    "bonus":   "โบนัสพิเศษ",
+}
+_POINT_CHANNEL_TH = {
+    "web": "เว็บ", "shopee": "Shopee", "line": "LINE", "tiktok": "TikTok", "admin": "ร้าน",
+}
+
+@app.get("/my/points")
+async def my_points(phone: str, limit: int = 100, x_auth_token: str = Header(default="")):
+    """ประวัติแต้มของลูกค้า — รวมทุกช่องทางตามเบอร์ 9 หลักท้าย (เว็บ+Shopee+LINE)
+    คืน: balance (ยอดคงเหลือ รวมทุก kind) + history (รายการล่าสุดก่อน: วันที่/ช่องทาง/ออเดอร์/+−)"""
+    ph = (phone or "").strip()
+    if not ph:
+        raise HTTPException(status_code=400, detail="ต้องระบุ phone")
+    _check_customer(x_auth_token, phone=ph)
+    sb = get_supabase()
+    p9 = re.sub(r"\D", "", ph)[-9:]
+    if not p9:
+        return {"phone9": "", "balance": 0.0, "count": 0, "history": []}
+    rows = (sb.table("point_ledger")
+            .select("order_id,channel,kind,points,ml_total,order_date,note,created_at")
+            .eq("phone9", p9)
+            .order("created_at", desc=True)
+            .limit(min(int(limit or 100), 200)).execute()).data or []
+    balance = round(sum(float(r.get("points") or 0) for r in rows), 1)
+    history = []
+    for r in rows:
+        kind = r.get("kind") or "earn"
+        oid  = r.get("order_id") or ""
+        # ซ่อน prefix ภายใน (rev-/adj-) ไม่ให้ลูกค้าสับสน — โชว์เลขออเดอร์เฉพาะ earn/redeem
+        ref  = "" if (oid.startswith("rev-") or oid.startswith("adj-")) else oid
+        history.append({
+            "date":       r.get("order_date") or (r.get("created_at") or "")[:10],
+            "created_at": r.get("created_at"),
+            "kind":       kind,
+            "points":     round(float(r.get("points") or 0), 1),
+            "channel":    r.get("channel") or "",
+            "channel_th": _POINT_CHANNEL_TH.get((r.get("channel") or "").lower(), r.get("channel") or ""),
+            "order_id":   ref,
+            "label":      _POINT_KIND_LABEL.get(kind, "รายการแต้ม"),
+            "note":       r.get("note") or "",
+        })
+    return {"phone9": p9, "balance": balance, "count": len(history), "history": history}
+
+
 @app.delete("/my/order/{order_id}")
 async def delete_my_order(order_id: str, phone: str = "", x_auth_token: str = Header(default="")):
     """ลูกค้าลบออเดอร์ 'ค้างชำระ' ของตัวเองได้ (เช่น สั่งซ้ำตอนระบบมีปัญหา)
