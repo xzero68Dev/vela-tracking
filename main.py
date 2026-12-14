@@ -5678,6 +5678,78 @@ async def fix_tracking(body: FixTrackingRequest, x_api_key: str = Header(default
             "carrier": carrier, "notified_via": notified}
 
 
+class SetTrackingStatusBody(BaseModel):
+    barcode:  Optional[str] = None     # เลขพัสดุ (SXF.../TH.../JM...)
+    order_id: Optional[str] = None     # หรือระบุ order_id ก็ได้ (จะหาเลขพัสดุให้เอง)
+    status:   str = "delivered"        # delivered | returned | in_transit | ...
+    notify:   bool = False             # ส่งแจ้งลูกค้าด้วยไหม (ดีฟอลต์ไม่ส่ง — กันสแปมของเก่าที่เพิ่งมาเคลียร์)
+
+@app.post("/admin/set-tracking-status")
+async def set_tracking_status(body: SetTrackingStatusBody, x_api_key: str = Header(default="")):
+    """Manual override สถานะพัสดุ — ใช้ตอน scraper อ่านไม่ได้/ไม่ครบ แต่เรารู้ว่าส่งถึงจริง
+    ทำเหมือน cron: อัปเดต shipments + orders + ให้แต้ม (delivered) / หักคืน (returned) · idempotent
+    ตัวอย่าง: {"barcode":"SXF112970001543","status":"delivered"}"""
+    check_admin_key(x_api_key)
+    sb = get_supabase()
+    status = (body.status or "delivered").strip().lower()
+    bc  = (body.barcode or "").strip().upper()
+    oid = (body.order_id or "").strip()
+    if not bc and not oid:
+        raise HTTPException(status_code=400, detail="ต้องระบุ barcode หรือ order_id อย่างน้อยหนึ่งอย่าง")
+
+    # เติมอีกฝั่งให้ครบ (barcode ↔ order_id ผ่านตาราง shipping)
+    if bc and not oid:
+        sr = sb.table("shipping").select("order_id").eq("tracking", bc).execute()
+        oid = sr.data[0]["order_id"] if sr.data else ""
+    if oid and not bc:
+        sr = sb.table("shipping").select("tracking").eq("order_id", oid).execute()
+        bc = (sr.data[0].get("tracking") or "").strip().upper() if sr.data else ""
+
+    is_done   = status in DONE_STATUSES
+    status_th = {"delivered": "จัดส่งสำเร็จ", "returned": "ตีกลับ",
+                 "in_transit": "อยู่ระหว่างขนส่ง", "out_for_delivery": "กำลังนำจ่าย"}.get(status, status)
+
+    # 1) shipments (ระบบติดตาม) — override ตรงๆ
+    if bc and bc != "-":
+        row = {"status": status, "status_th": status_th, "is_done": is_done,
+               "last_checked_at": datetime.utcnow().isoformat()}
+        exists = sb.table("shipments").select("barcode").eq("barcode", bc).execute()
+        if exists.data:
+            sb.table("shipments").update(row).eq("barcode", bc).execute()
+        else:
+            sb.table("shipments").insert({**row, "barcode": bc}).execute()
+
+    # 2) orders + แต้ม (เฉพาะสถานะปลายทาง) — เหมือน cron ทุกประการ · idempotent
+    points = None
+    if oid and is_done:
+        try:
+            order_new = "ตีกลับ" if status == "returned" else "จัดส่งสำเร็จ"
+            sb.table("orders").update({"status": order_new}).eq("order_id", oid).execute()
+            if status == "returned":
+                points = _reverse_points(sb, oid, "ปรับมือ: พัสดุตีกลับ")
+            else:
+                points = _award_points_delivered(sb, oid)   # idempotent (เช็คแถว earn อยู่แล้ว)
+            print(f"[set-status] {bc or oid} → {status} · order {oid} · points={points}")
+        except Exception as e:
+            print(f"[set-status] order/points error: {e}")
+
+    # 3) แจ้งลูกค้า (ถ้าสั่ง) — เฉพาะ delivered
+    notified = None
+    if body.notify and oid and status == "delivered":
+        try:
+            _or = sb.table("orders").select("phone,customer").eq("order_id", oid).execute()
+            if _or.data and _or.data[0].get("phone"):
+                _ln = (LINE_TEMPLATES.get("delivered") or "").replace("{barcode}", bc)
+                _sm = (SMS_TEMPLATES.get("delivered")  or "").replace("{barcode}", bc)
+                notified = await _notify_customer(sb, oid, _or.data[0]["phone"], _or.data[0].get("customer") or "",
+                                                  _ln, _sm, "delivered")
+        except Exception as e:
+            print(f"[set-status] notify error: {e}")
+
+    return {"success": True, "barcode": bc or None, "order_id": oid or None,
+            "status": status, "is_done": is_done, "points": points, "notified_via": notified}
+
+
 @app.post("/admin/sync-order-status")
 async def sync_order_status(x_api_key: str = Header(default="")):
     """เชื่อมสถานะ orders ให้ตรงกับ shipments — พัสดุที่ส่งถึง/ตีกลับแล้ว → อัปเดต order ให้ตรง
